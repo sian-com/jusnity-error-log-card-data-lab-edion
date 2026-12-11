@@ -56,8 +56,8 @@ if [[ "$ready_ok" -ne 1 ]]; then
   echo "ERROR: ${SERVICE_ID} did not become ready on ${BASE_URL} (another service on this port?)" >&2
   exit 1
 fi
-if [[ -z "$(docker compose ps -q app)" || -z "$(docker compose ps -q db)" ]]; then
-  echo "ERROR: app/db containers of this compose project are not running" >&2
+if [[ -z "$(docker compose ps -q app)" || -z "$(docker compose ps -q db)" || -z "$(docker compose ps -q gateway)" ]]; then
+  echo "ERROR: app/db/gateway containers of this compose project are not running" >&2
   exit 1
 fi
 
