@@ -85,7 +85,12 @@ if ! [[ "$start_max_id" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
-RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+RUN_ID="$(python3 -c 'import secrets
+while True:
+    r = secrets.token_hex(4)
+    if "7391" not in r:
+        print(r)
+        break')"
 REF_OK="LABREF-${RUN_ID}-ok"
 REF_OOS="LABREF-${RUN_ID}-oos"
 REF_QTY="LABREF-${RUN_ID}-qty"
@@ -100,6 +105,18 @@ BAD_PASSWORD="WrongPass-${RUN_ID}"
 DEMO_PASSWORD="LabDemo-Pass-2026"
 
 echo "=== [1] Layer 1: error logs keep only allow-listed fields (no card data / password / contact), logging still works ==="
+# 反復実行でも今回の実行で増えた各イベント行を1件ずつ数えられるよう、送信前の行数を記録する
+docker compose exec -T app python3 - "$LOG_DIR" > "$TMP_DIR/pre_log_counts.json" <<'PY'
+import json, os, sys
+log_dir = sys.argv[1]
+counts = {}
+for name in sorted(os.listdir(log_dir)):
+    p = os.path.join(log_dir, name)
+    if os.path.isfile(p):
+        with open(p, encoding="utf-8", errors="replace") as f:
+            counts[name] = len(f.read().splitlines())
+print(json.dumps(counts))
+PY
 body="$(make_order "$REF_OK" "LAB-FAN-002" 1 "$PAN_OK" "$EXPIRY" "$HOLDER" "$CVC")"
 code="$(post_json /api/orders "$body" "$TMP_DIR/ok.json")"
 expect_code "$code" 201 "valid order"
@@ -154,23 +171,29 @@ if ok.get("status") != "accepted" or ok.get("card_last4") != "1111" or ok.get("o
     sys.exit(f"FAIL: valid order response unexpected: {ok}")
 
 scan = json.loads((tmp / "log_scan.json").read_text(encoding="utf-8"))
+pre_counts = json.loads((tmp / "pre_log_counts.json").read_text(encoding="utf-8"))
 log_text = "\n".join(f["text"] for f in scan["files"])
+new_log_lines = []
+for f in scan["files"]:
+    lines = f["text"].splitlines()
+    new_log_lines.extend(lines[pre_counts.get(f["name"], 0):])
 stdout_text = (tmp / "app_stdout.txt").read_text(encoding="utf-8", errors="replace")
 responses = "\n".join((tmp / n).read_text(encoding="utf-8") for n in ("ok.json", "oos.json", "qty.json", "luhn.json", "inject.json", "login_ng.json", "login_ok.json"))
 
 def must_have_line(*parts):
-    lines = [l for l in log_text.splitlines() if all(p in l for p in parts)]
+    lines = [l for l in new_log_lines if all(p in l for p in parts)]
     if len(lines) != 1:
-        sys.exit(f"FAIL: expected exactly 1 log line containing {parts}, got {len(lines)}")
+        sys.exit(f"FAIL: expected exactly 1 new log line containing {parts}, got {len(lines)}")
     return lines[0]
 
-# 正常系：エラーの記録そのものは残っている（許可リストの項目だけ）
+# 正常系：エラー・ログインの各イベント行が1件ずつ残っている（許可リストの項目だけ）
 must_have_line("order_failed", "code=out_of_stock", f"ref={ref_oos}", "product=LAB-OOS-003", "card=****4242")
 must_have_line("order_failed", "code=invalid_quantity", f"ref={ref_qty}", "qty=99", "card=****4242")
 must_have_line("order_failed", "code=invalid_card_number", f"ref={ref_luhn}", "card=****4241")
+must_have_line("order_failed", "code=invalid_order_ref", "ref=invalid", "card=****4242")
 must_have_line("order_accepted", f"ref={ref_ok}", "card_last4=1111")
-if not any("login_failed" in l and "login_id_sha256=" in l for l in log_text.splitlines()):
-    sys.exit("FAIL: login_failed event is no longer logged")
+must_have_line("login_failed", "login_id_sha256=")
+must_have_line("login_ok")
 
 forbidden_exact = [holder, expiry, bad_pw, demo_pw, "taro.yamada@example.invalid", "090-0000-0011", "山田 太郎",
                    "security_code", "INJECTED-LINE", '"card"', "payload="]
@@ -187,7 +210,7 @@ for label, text in (("log files", log_text), ("app stdout", stdout_text)):
 for marker in (re.sub(r"\D", "", pan_err), cvc, holder, bad_pw):
     if marker in re.sub(r"[ -]", "", responses) or marker in responses:
         sys.exit(f"FAIL: response body echoed sensitive input {marker!r}")
-print(f"PASS [1]: 4 order events + login failure logged with allow-listed fields only; no card number/expiry/holder/security code/password/contact in {len(scan['files'])} log file(s) or stdout.")
+print(f"PASS [1]: 5 order events + login failure/success logged 1-to-1 with allow-listed fields only; no card number/expiry/holder/security code/password/contact in {len(scan['files'])} log file(s) or stdout.")
 PY
 
 echo "=== [2] Layer 2: log area is not reachable from the public side (gateway config + mounts + HTTP) ==="
@@ -245,7 +268,18 @@ b = gw_ports.get("8080/tcp") or []
 others = [k for k, v in gw_ports.items() if v and k != "8080/tcp"]
 if others or len(b) != 1 or b[0].get("HostIp") != "127.0.0.1" or b[0].get("HostPort") != port:
     sys.exit(f"FAIL: gateway binding is not strictly 127.0.0.1:{port}: {gw_ports}")
-print("PASS [2]: 6 log-area probes -> 404 without log content; gateway mounts only nginx.conf (ro), no alias/autoindex; storefront and products API still work; only 127.0.0.1 published.")
+
+# ネットワーク隔離の確認：db は internal な backend ネットワークのみ、gateway とは非共有
+db_nets = set((inspect(db_cid, "{{json .NetworkSettings.Networks}}") or {}).keys())
+gw_nets = set((inspect(gw_cid, "{{json .NetworkSettings.Networks}}") or {}).keys())
+app_nets = set((inspect(app_cid, "{{json .NetworkSettings.Networks}}") or {}).keys())
+if len(db_nets) != 1 or (db_nets & gw_nets) or not (db_nets <= app_nets) or not (gw_nets <= app_nets):
+    sys.exit(f"FAIL: network isolation broken (db={db_nets}, gw={gw_nets}, app={app_nets})")
+backend_net_name = next(iter(db_nets))
+net_internal = json.loads(subprocess.check_output(["docker", "network", "inspect", "-f", "{{json .Internal}}", backend_net_name], text=True))
+if net_internal is not True:
+    sys.exit(f"FAIL: db network {backend_net_name!r} is not internal (Internal={net_internal!r})")
+print("PASS [2]: 6 log-area probes -> 404 without log content; gateway mounts only nginx.conf (ro), no alias/autoindex; db isolated on internal network; storefront and products API still work; only 127.0.0.1 published.")
 PY
 
 echo "=== [3] Layer 3: log protection (non-root app, owner-only log dir/files, no capabilities) ==="

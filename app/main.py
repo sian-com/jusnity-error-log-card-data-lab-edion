@@ -245,13 +245,17 @@ async def login(request: Request):
         return JSONResponse({"detail": "invalid_body"}, status_code=400)
     login_id = str(body.get("login_id", ""))
     password = str(body.get("password", ""))
-    with db() as conn:
-        row = conn.execute(
-            "SELECT display_name, password_salt, password_hash FROM lab_customers WHERE login_id = %s", (login_id,)
-        ).fetchone()
-    if row and row[1] and secrets.compare_digest(hash_password(password, row[1]), row[2]):
-        logger.info("login_ok")
-        return {"login": "ok", "display_name": row[0]}
+    try:
+        with db() as conn:
+            row = conn.execute(
+                "SELECT display_name, password_salt, password_hash FROM lab_customers WHERE login_id = %s", (login_id,)
+            ).fetchone()
+        if row and row[1] and secrets.compare_digest(hash_password(password, row[1]), row[2]):
+            logger.info("login_ok")
+            return {"login": "ok", "display_name": row[0]}
+    except Exception as exc:
+        logger.error("login_crashed exc=%s", type(exc).__name__)
+        return JSONResponse({"detail": "internal_error"}, status_code=500)
     # ログ記録層：パスワードは記録しない。ログイン ID も短いハッシュだけを残す
     logger.warning("login_failed login_id_sha256=%s", login_id_digest(login_id))
     return JSONResponse({"detail": "invalid_credentials"}, status_code=401)
