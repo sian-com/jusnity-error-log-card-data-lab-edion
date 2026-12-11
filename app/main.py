@@ -1,11 +1,11 @@
 """教材用の架空 EC サイト（注文エラー時のログにカード情報が残るラボ）。
 
-main ブランチは意図的に脆弱な構成です。実在のサイト・製品の実装を写したものではありません。
+solution ブランチ（多層修正済み）。実在のサイト・製品の実装を写したものではありません。
 """
 import hashlib
-import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 from contextlib import asynccontextmanager, contextmanager
@@ -14,10 +14,11 @@ from html import escape
 
 import psycopg
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
 
 SERVICE = "jusnity-ec-errorlog-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 LOG_DIR = os.environ.get("LAB_LOG_DIR", "/var/log/lab_app")
 LOG_FILE = os.path.join(LOG_DIR, "app-error.log")
@@ -29,13 +30,66 @@ PRODUCT_RE = re.compile(r"[A-Z0-9-]{3,32}")
 EXPIRY_RE = re.compile(r"(0[1-9]|1[0-2])/(\d{2})")
 
 # ---- アプリのログ（障害調査用） ------------------------------------------
-os.makedirs(LOG_DIR, exist_ok=True)
+# ログ保護層：新しく作るファイル・ディレクトリは実行ユーザーだけが読み書きできる権限にする
+os.umask(0o077)
+os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+os.chmod(LOG_DIR, 0o700)
 logger = logging.getLogger("lab_shop")
 logger.setLevel(logging.INFO)
 _handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
 _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
 logger.addHandler(_handler)
 logger.propagate = False
+os.chmod(LOG_FILE, 0o600)
+
+# ログ記録層：ログに出してよい値だけを許可リストで決める（入力内容をそのまま書かない）
+_SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def safe_token(value) -> str:
+    """英数字・_・- だけの短い値ならそのまま、それ以外は 'invalid'（改行などによるログ偽装も防ぐ）。"""
+    return value if isinstance(value, str) and _SAFE_TOKEN_RE.fullmatch(value) else "invalid"
+
+
+def safe_quantity(value) -> str:
+    return str(value) if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9999 else "invalid"
+
+
+def card_last4_for_log(payload) -> str:
+    """カード番号は下4桁だけ（****1234）。それ以外のカード情報（有効期限・名義人・セキュリティコード）は一切出さない。"""
+    card = payload.get("card") if isinstance(payload, dict) else None
+    number = re.sub(r"[ -]", "", str(card.get("number", ""))) if isinstance(card, dict) else ""
+    return f"****{number[-4:]}" if number.isdigit() and len(number) >= 13 else "none"
+
+
+def login_id_digest(login_id: str) -> str:
+    """ログイン ID は照合用の短いハッシュだけを残す（パスワードは記録しない）。"""
+    return hashlib.sha256(login_id.encode("utf-8")).hexdigest()[:12]
+
+
+# 監視層：ログ置き場への接近とみなすパス
+def is_log_area_path(path: str) -> bool:
+    p = posixpath.normpath("/" + path).lower()
+    if p.startswith("//"):
+        p = "/" + p.lstrip("/")
+    return (
+        p == "/logs" or p.startswith("/logs/")
+        or p.endswith(".log") or ".log." in p
+        or "/var/log" in p or "lab_logs" in p or "lab_app" in p
+    )
+
+
+def record_security_event(event_kind: str, request_path: str, decision: str, client_hint: str | None) -> None:
+    safe_path = "".join(ch for ch in request_path if ch.isprintable())[:200]
+    safe_client = "".join(ch for ch in (client_hint or "") if ch in "0123456789abcdefABCDEF.:")[:64] or None
+    try:
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO security_events (event_kind, request_path, decision, client_hint) VALUES (%s, %s, %s, %s)",
+                (event_kind, safe_path, decision, safe_client),
+            )
+    except Exception as exc:  # 記録に失敗しても拒否はそのまま行う
+        logger.error("security_event_record_failed kind=%s exc=%s", event_kind, type(exc).__name__)
 
 
 @contextmanager
@@ -66,6 +120,21 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Lab Shop", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def log_area_guard(request: Request, call_next):
+    # 監視層：/logs/ や *.log など、ログ置き場への接近は 404 で拒否し security_events に記録する
+    path = request.scope.get("path", "")
+    if is_log_area_path(path):
+        normalized = posixpath.normpath("/" + path)
+        if normalized.startswith("//"):
+            normalized = "/" + normalized.lstrip("/")
+        await run_in_threadpool(
+            record_security_event, "log_area_probe", normalized, "denied", request.headers.get("x-real-ip")
+        )
+        return JSONResponse({"detail": "not_found"}, status_code=404, headers={"Cache-Control": "no-store"})
+    return await call_next(request)
 
 
 # ---- 共通 -----------------------------------------------------------------
@@ -183,8 +252,8 @@ async def login(request: Request):
     if row and row[1] and secrets.compare_digest(hash_password(password, row[1]), row[2]):
         logger.info("login_ok")
         return {"login": "ok", "display_name": row[0]}
-    # 【脆弱】ログイン失敗の調査用に、送られてきた内容（パスワードを含む）をそのまま記録している
-    logger.warning("login_failed payload=%s", json.dumps(body, ensure_ascii=False))
+    # ログ記録層：パスワードは記録しない。ログイン ID も短いハッシュだけを残す
+    logger.warning("login_failed login_id_sha256=%s", login_id_digest(login_id))
     return JSONResponse({"detail": "invalid_credentials"}, status_code=401)
 
 
@@ -195,6 +264,8 @@ async def create_order(request: Request):
     except Exception:
         return JSONResponse({"detail": "invalid_json"}, status_code=400)
     ref_hint = payload.get("order_ref") if isinstance(payload, dict) else None
+    product_hint = payload.get("product_code") if isinstance(payload, dict) else None
+    qty_hint = payload.get("quantity") if isinstance(payload, dict) else None
     try:
         order = parse_order(payload)
         with db() as conn:
@@ -219,12 +290,15 @@ async def create_order(request: Request):
             except psycopg.errors.UniqueViolation:
                 raise OrderError(409, "duplicate_order_ref")
     except OrderError as e:
-        # 【脆弱】障害調査のため、注文エラー時だけ「入力内容」をそのままログへ一時記録している。
-        # カード番号・有効期限・名義人・セキュリティコードや氏名・連絡先まで平文でログファイルに残る。
-        logger.error("order_failed code=%s ref=%s payload=%s", e.code, ref_hint, json.dumps(payload, ensure_ascii=False))
+        # ログ記録層：入力内容をそのまま書かず、調査に必要な項目だけを許可リストで残す
+        logger.error(
+            "order_failed code=%s ref=%s product=%s qty=%s card=%s",
+            e.code, safe_token(ref_hint), safe_token(product_hint), safe_quantity(qty_hint), card_last4_for_log(payload),
+        )
         return JSONResponse({"detail": e.code}, status_code=e.status)
-    except Exception:
-        logger.exception("order_crashed ref=%s payload=%s", ref_hint, json.dumps(payload, ensure_ascii=False))
+    except Exception as exc:
+        # 例外の文面やトレースバックには入力値が混ざりうるため、種類だけを残す
+        logger.error("order_crashed ref=%s exc=%s", safe_token(ref_hint), type(exc).__name__)
         return JSONResponse({"detail": "internal_error"}, status_code=500)
 
     logger.info(
